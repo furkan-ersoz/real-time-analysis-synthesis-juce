@@ -1,0 +1,151 @@
+name: Build & Release
+
+# Builds the AU / VST3 / Standalone plugin for macOS (universal) and VST3 / Standalone for Windows.
+# - Push a tag like v0.1.0 to build and publish a GitHub Release with the zipped binaries.
+# - Run it manually (Actions > Build & Release > Run workflow) to build without releasing;
+#   the zips are then attached to the workflow run as artifacts.
+#
+# Release builds skip the optional Essentia backend (RTAS_WITH_ESSENTIA=OFF): it needs a
+# static Essentia build that is not practical on Windows runners.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  JUCE_REF: 9.0.6                                       # see docs/DEPENDENCIES.md
+  POCKETFFT_SHA: 2b80f5e8f323e5c5f5aa8f4f579265d9c364728d  # mreineck/pocketfft, branch cpp
+  BUILD_TYPE: Release
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-15-intel   # arm64 hosted runners often hit capacity limits; the build is universal anyway
+            targets: RTAnalSynth_AU RTAnalSynth_VST3 RTAnalSynth_Standalone
+            cmake_args: -G Ninja -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          - name: Windows
+            os: windows-latest
+            targets: RTAnalSynth_VST3 RTAnalSynth_Standalone
+            cmake_args: -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version label
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then v="$GITHUB_REF_NAME"; else v="dev-${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache JUCE
+        uses: actions/cache@v4
+        with:
+          path: libs/JUCE
+          key: juce-${{ env.JUCE_REF }}
+
+      - name: Fetch dependencies (JUCE, pocketfft)
+        shell: bash
+        run: |
+          if [[ ! -f libs/JUCE/CMakeLists.txt ]]; then
+            git clone --depth 1 --branch "$JUCE_REF" https://github.com/juce-framework/JUCE.git libs/JUCE
+          fi
+          mkdir -p core/third_party/pocketfft
+          curl -fsSL -o core/third_party/pocketfft/pocketfft_hdronly.h \
+            "https://raw.githubusercontent.com/mreineck/pocketfft/${POCKETFFT_SHA}/pocketfft_hdronly.h"
+
+      - name: Install Ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+
+      - name: Configure
+        shell: bash
+        run: >
+          cmake -S . -B build ${{ matrix.cmake_args }}
+          -DCMAKE_BUILD_TYPE=$BUILD_TYPE
+          -DRTAS_WITH_ESSENTIA=OFF
+          -DRTAS_BUILD_TESTS=OFF
+
+      - name: Build
+        shell: bash
+        run: |
+          for t in ${{ matrix.targets }}; do
+            cmake --build build --config $BUILD_TYPE --target "$t" --parallel 4
+          done
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          A="build/RTAnalSynth_artefacts/$BUILD_TYPE"
+          OUT="dist/RTAnalSynth-$VERSION-macOS"
+          mkdir -p "$OUT"
+          cp -R "$A/AU/RTAnalSynth.component" "$A/VST3/RTAnalSynth.vst3" "$A/Standalone/RTAnalSynth.app" "$OUT/"
+          # Ad-hoc signature: required to load on Apple Silicon. Not notarized (see INSTALL.txt).
+          for b in "$OUT"/*.component "$OUT"/*.vst3 "$OUT"/*.app; do codesign --force --deep --sign - "$b"; done
+          cp LICENSE "$OUT/"
+          cat > "$OUT/INSTALL.txt" <<'TXT'
+          RTAnalSynth for macOS (universal: Apple Silicon + Intel)
+
+          AU:    copy RTAnalSynth.component to ~/Library/Audio/Plug-Ins/Components/
+          VST3:  copy RTAnalSynth.vst3      to ~/Library/Audio/Plug-Ins/VST3/
+          App:   copy RTAnalSynth.app       to /Applications/
+
+          These builds are not notarized. If macOS refuses to open them, remove the
+          quarantine flag after copying, for example:
+            xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/Components/RTAnalSynth.component
+          TXT
+          (cd dist && ditto -c -k --keepParent "RTAnalSynth-$VERSION-macOS" "RTAnalSynth-$VERSION-macOS.zip")
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $A = "build/RTAnalSynth_artefacts/$env:BUILD_TYPE"
+          $Out = "dist/RTAnalSynth-$env:VERSION-Windows"
+          New-Item -ItemType Directory -Force -Path $Out | Out-Null
+          Copy-Item -Recurse "$A/VST3/RTAnalSynth.vst3" $Out
+          Copy-Item "$A/Standalone/RTAnalSynth.exe" $Out
+          Copy-Item LICENSE $Out
+          @"
+          RTAnalSynth for Windows (x64)
+
+          VST3: copy the RTAnalSynth.vst3 folder to C:\Program Files\Common Files\VST3\
+          App:  run RTAnalSynth.exe
+          "@ | Set-Content "$Out/INSTALL.txt"
+          Compress-Archive -Path $Out -DestinationPath "dist/RTAnalSynth-$env:VERSION-Windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RTAnalSynth-${{ steps.ver.outputs.version }}-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

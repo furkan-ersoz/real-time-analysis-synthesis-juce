@@ -86,6 +86,16 @@ Tests (unit, golden comparison against sms-tools, real-time allocation guard, st
 cd build-dev && ctest -C Debug
 ```
 
+Configure with `-DRTAS_BUILD_TESTS=OFF` to build only the plugin and app, without the tests and offline tools.
+
+## Releases
+
+The [`Build & Release`](.github/workflows/release.yml) workflow builds AU, VST3 and Standalone for macOS (universal, ad-hoc signed, not notarized) and VST3 and Standalone for Windows (x64). Pushing a tag such as `v0.1.0` publishes a GitHub Release with the zipped binaries; running the workflow by hand only attaches them to the run. Release builds leave out the optional Essentia backend.
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
 ## Repository layout
 
 ```

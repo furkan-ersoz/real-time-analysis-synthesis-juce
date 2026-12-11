@@ -1,13 +1,34 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include <mach/mach.h>
+#if JUCE_MAC
+ #include <mach/mach.h>
+#elif JUCE_WINDOWS
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
+ #include <psapi.h>
+ #pragma comment (lib, "psapi.lib")
+#endif
 
+// Resident memory of this process in MB, or -1 when unavailable.
 static double residentMB()
 {
+   #if JUCE_MAC
     mach_task_basic_info info {};
     mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
     if (task_info (mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t) &info, &count) != KERN_SUCCESS) return -1;
     return (double) info.resident_size / (1024.0 * 1024.0);
+   #elif JUCE_WINDOWS
+    PROCESS_MEMORY_COUNTERS pmc {};
+    if (! GetProcessMemoryInfo (GetCurrentProcess(), &pmc, sizeof (pmc))) return -1;
+    return (double) pmc.WorkingSetSize / (1024.0 * 1024.0);
+   #else
+    return -1;
+   #endif
 }
 
 static const char* kModelLabels[] = { "STFT", "Sine", "Harmonic", "Stochastic", "SPR", "SPS", "HPR", "HPS" };
